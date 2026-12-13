@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -9,6 +10,7 @@ import typer
 import uvicorn
 
 from projectdock.core.config import get_settings
+from projectdock.deployment.planner import build_deployment_plan
 from projectdock.discovery.scanner import discover_local_project
 
 app = typer.Typer(name="projectdock", help="ProjectDock infrastructure CLI")
@@ -28,6 +30,17 @@ def discover(
         typer.echo(f"Manifest written to {output}")
     else:
         typer.echo(json_str)
+
+
+@app.command()
+def plan(
+    path: Path = typer.Argument(..., help="Path to a local project directory"),
+    environment: str = typer.Option("development", "--env", "-e", help="Target environment"),
+) -> None:
+    """Analyze a local project and output a deployment plan + portable config previews."""
+    manifest = discover_local_project(path)
+    deployment_plan = build_deployment_plan(manifest, environment=environment)
+    typer.echo(json.dumps(deployment_plan.to_dict(), indent=2))
 
 
 @app.command()

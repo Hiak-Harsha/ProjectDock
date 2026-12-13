@@ -145,3 +145,85 @@ class AuditEventResponse(BaseModel):
     status: str
     detail_json: str
     created_at: datetime
+
+
+class GitHubRegisterRequest(BaseModel):
+    repo: str  # URL or owner/repo
+    execution_target: Literal["local", "cloud", "hybrid"] = "cloud"
+
+
+class GitHubConnectionUpsert(BaseModel):
+    repo_full_name: str
+    default_branch: str = "main"
+    webhook_secret: str = ""
+
+
+class GitHubConnectionResponse(BaseModel):
+    id: str
+    project_id: str
+    repo_full_name: str
+    default_branch: str
+    has_webhook_secret: bool
+    last_event_at: datetime | None
+    created_at: datetime
+
+
+class GitHubEventResponse(BaseModel):
+    id: str
+    project_id: str | None
+    event_type: str
+    delivery_id: str | None
+    repo_full_name: str
+    branch: str | None
+    commit_sha: str | None
+    sender: str | None
+    signature_verified: bool
+    action_taken: str
+    received_at: datetime
+
+
+class DeploymentPolicyUpsert(BaseModel):
+    environment_name: Literal["local", "development", "staging", "production"]
+    branch_pattern: str = "main"
+    auto_deploy: bool = False
+    require_approval: bool = True
+
+
+class DeploymentPolicyResponse(BaseModel):
+    id: str
+    project_id: str
+    environment_name: str
+    branch_pattern: str
+    auto_deploy: bool
+    require_approval: bool
+    updated_at: datetime
+
+
+class DeploymentPlanRequest(BaseModel):
+    environment_name: Literal["local", "development", "staging", "production"] = "development"
+    branch: str | None = None
+    commit_sha: str | None = None
+
+
+class DeploymentExecuteRequest(BaseModel):
+    build_command_override: str | None = None
+
+
+class DeploymentResponse(BaseModel):
+    id: str
+    project_id: str
+    environment_name: str
+    provider: str
+    status: str
+    commit_sha: str | None
+    branch: str
+    release_tag: str
+    image_tag: str | None
+    endpoint_url: str | None
+    plan_json: str
+    build_logs: str
+    failure_reason: str | None
+    triggered_by: str
+    started_at: datetime | None
+    finished_at: datetime | None
+    created_at: datetime

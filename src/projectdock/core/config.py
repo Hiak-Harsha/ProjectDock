@@ -29,8 +29,13 @@ class Settings(BaseSettings):
     )
     encryption_key: str = ""
     access_token_expire_minutes: int = 1440
+    # CORS allowed origins (comma-separated)
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     rate_limit_requests_per_minute: int = 120
+
+    # GitHub integration (optional; required for private repos & webhook verification)
+    github_token: str = ""
+    github_webhook_secret: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:

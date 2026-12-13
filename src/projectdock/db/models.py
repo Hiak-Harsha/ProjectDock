@@ -123,3 +123,68 @@ class AuditEvent(Base):
     status: Mapped[str] = mapped_column(String(32), default="success", nullable=False)
     detail_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class Deployment(Base):
+    __tablename__ = "deployments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    environment_name: Mapped[str] = mapped_column(String(32), default="development", nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), default="local-docker", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="planned", nullable=False)
+    commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    branch: Mapped[str] = mapped_column(String(64), default="main", nullable=False)
+    release_tag: Mapped[str] = mapped_column(String(64), default="v1", nullable=False)
+    image_tag: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    endpoint_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    plan_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    build_logs: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    triggered_by: Mapped[str] = mapped_column(String(64), default="manual", nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class DeploymentPolicy(Base):
+    __tablename__ = "deployment_policies"
+    __table_args__ = (UniqueConstraint("project_id", "environment_name", name="uq_policy_project_env"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    environment_name: Mapped[str] = mapped_column(String(32), nullable=False)
+    branch_pattern: Mapped[str] = mapped_column(String(64), default="main", nullable=False)
+    auto_deploy: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    require_approval: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+
+
+class GitHubConnection(Base):
+    __tablename__ = "github_connections"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(String(36), ForeignKey("projects.id", ondelete="CASCADE"), unique=True, nullable=False)
+    repo_full_name: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    default_branch: Mapped[str] = mapped_column(String(64), default="main", nullable=False)
+    encrypted_webhook_secret: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    last_event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class GitHubEvent(Base):
+    __tablename__ = "github_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("projects.id", ondelete="SET NULL"), nullable=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    delivery_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    repo_full_name: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    branch: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sender: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    signature_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    action_taken: Mapped[str] = mapped_column(String(128), default="recorded", nullable=False)
+    payload_summary_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
