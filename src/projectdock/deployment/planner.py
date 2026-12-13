@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from projectdock.deployment.docker_adapter import check_docker_daemon
 from projectdock.schemas.manifest import ProjectManifest
 
 
@@ -121,15 +122,21 @@ def _generate_ci_workflow(manifest: ProjectManifest) -> str:
 def build_deployment_plan(manifest: ProjectManifest, environment: str = "development") -> DeploymentPlan:
     """Create a deterministic DeploymentPlan from a ProjectManifest."""
     warnings: list[str] = []
-    if manifest.architecture_kind in {"desktop_utility", "cli_tool"}:
+    if environment == "local" or manifest.architecture_kind in {"desktop_utility", "cli_tool"}:
         strategy = "windows-local-process"
         provider = "windows-local"
     elif manifest.docker.has_compose:
         strategy = "docker-compose"
         provider = "local-docker"
     elif manifest.docker.has_dockerfile or manifest.architecture_kind in {"api_service", "fullstack_app", "frontend_app"}:
-        strategy = "docker-container"
-        provider = "local-docker"
+        docker_ok, _ = check_docker_daemon()
+        if docker_ok or environment in {"staging", "production"} or manifest.docker.has_dockerfile:
+            strategy = "docker-container"
+            provider = "local-docker"
+        else:
+            strategy = "windows-local-process"
+            provider = "windows-local"
+            warnings.append("Docker daemon is not running; using Windows local execution for development.")
     else:
         strategy = "local-build-only"
         provider = "windows-local"

@@ -147,6 +147,7 @@ export default function ProjectDockDashboard() {
   const [audits, setAudits] = useState<AuditEvent[]>([]);
 
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [planEnv, setPlanEnv] = useState<string>("local");
   const [deployments, setDeployments] = useState<Deployment[]>([]);
   const [aiReport, setAiReport] = useState<AiDiagnosis | null>(null);
 
@@ -771,9 +772,19 @@ export default function ProjectDockDashboard() {
                       <option key={p.id} value={p.id}>{p.name}</option>
                     ))}
                   </select>
+                  <select
+                    value={planEnv}
+                    onChange={(e) => setPlanEnv(e.target.value)}
+                    style={{ padding: "8px 10px", background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "var(--radius)", fontSize: 13 }}
+                  >
+                    <option value="local">local</option>
+                    <option value="development">development</option>
+                    <option value="staging">staging</option>
+                    <option value="production">production</option>
+                  </select>
                   {selectedProjectId && (
                     <button
-                      onClick={() => void planDeployment(selectedProjectId)}
+                      onClick={() => void planDeployment(selectedProjectId, planEnv)}
                       style={{ padding: "8px 12px", background: "var(--ink)", color: "#fff", border: 0, borderRadius: "var(--radius)", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
                     >
                       + Plan Release

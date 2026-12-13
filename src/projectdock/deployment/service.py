@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -145,7 +147,23 @@ def execute_deployment(
             return deployment
 
         image_tag = deployment.image_tag or f"projectdock/{project.slug}:{deployment.release_tag}"
-        build_res = build_docker_image(image_tag=image_tag, context_dir=project.local_path)
+        dockerfile_path = Path(project.local_path) / "Dockerfile"
+        temp_df: str | None = None
+        if not dockerfile_path.is_file():
+            generated_df = (plan_data.get("artifacts") or {}).get("dockerfile")
+            if generated_df:
+                with tempfile.NamedTemporaryFile("w", suffix=".Dockerfile", delete=False, encoding="utf-8") as tf:
+                    tf.write(generated_df)
+                    temp_df = tf.name
+        try:
+            build_res = build_docker_image(
+                image_tag=image_tag,
+                context_dir=project.local_path,
+                dockerfile=temp_df or "Dockerfile",
+            )
+        finally:
+            if temp_df:
+                Path(temp_df).unlink(missing_ok=True)
         collected_logs.append(build_res.logs)
         if not build_res.ok:
             deployment.status = "failed"
