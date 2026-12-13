@@ -92,3 +92,37 @@ def test_ai_operations_diagnosis_and_audit_trail(auth_client, tmp_path: Path):
     # Verify audit event recorded
     audits = client.get("/api/v1/audit", headers=headers).json()
     assert any(a["action"] == "ai.diagnose" for a in audits)
+
+
+def test_cloud_provider_credentials_and_auto_selection(auth_client):
+    client, headers = auth_client
+
+    # Register frontend project -> should auto-select vercel and fail honestly when VERCEL_TOKEN is missing
+    fe = client.post(
+        "/api/v1/projects",
+        headers=headers,
+        json={
+            "name": "MyFrontend",
+            "source_type": "github",
+            "repo_url": "https://github.com/Hiak-Harsha/ProjectDock",
+            "architecture_kind": "frontend_app",
+            "execution_target": "cloud",
+        },
+    ).json()
+
+    missing = client.post(f"/api/v1/projects/{fe['id']}/deploy-cloud", headers=headers, json={})
+    assert missing.status_code == 400
+    assert "VERCEL_TOKEN" in missing.text
+
+    # Save encrypted Render credentials -> providers endpoint reflects credentials_configured=True without leaking secret
+    save = client.put(
+        "/api/v1/providers/render/credentials",
+        headers=headers,
+        json={"secrets": {"RENDER_API_KEY": "rnd_super_secret_123"}},
+    )
+    assert save.status_code == 200
+    assert save.json()["credentials_configured"] is True
+
+    providers = {p["id"]: p for p in client.get("/api/v1/providers", headers=headers).json()}
+    assert providers["render"]["credentials_configured"] is True
+    assert "rnd_super_secret_123" not in str(providers)

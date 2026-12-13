@@ -170,6 +170,8 @@ export default function ProjectDockDashboard() {
   const [hcUrl, setHcUrl] = useState<string>("http://127.0.0.1:8742/health");
   const [newTokenName, setNewTokenName] = useState<string>("desktop-companion");
   const [createdToken, setCreatedToken] = useState<string>("");
+  const [credProvider, setCredProvider] = useState<string>("render");
+  const [credSecret, setCredSecret] = useState<string>("");
 
   useEffect(() => {
     const saved = window.localStorage.getItem("projectdock_token");
@@ -349,6 +351,42 @@ export default function ProjectDockDashboard() {
       setStatusBanner({ kind: "ok", text: `Rolled back cleanly as ${res.release_tag}.` });
     } catch (err) {
       setStatusBanner({ kind: "err", text: err instanceof Error ? err.message : "Rollback failed" });
+    }
+  }
+
+  async function deployProjectCloud(projectId: string) {
+    try {
+      const dep = await apiFetch<Deployment>(`/api/v1/projects/${projectId}/deploy-cloud`, {
+        method: "POST",
+        body: JSON.stringify({ environment_name: "production" }),
+      });
+      await refreshAll();
+      setStatusBanner({
+        kind: dep.status === "healthy" ? "ok" : "err",
+        text:
+          dep.status === "healthy"
+            ? `Cloud deploy (${dep.provider}) ${dep.release_tag}: ${dep.endpoint_url || "triggered"}`
+            : dep.failure_reason || "Cloud deploy failed",
+      });
+    } catch (err) {
+      setStatusBanner({ kind: "err", text: err instanceof Error ? err.message : "Cloud deploy failed" });
+    }
+  }
+
+  async function saveProviderCredentials(e: React.FormEvent) {
+    e.preventDefault();
+    if (!credSecret.trim()) return;
+    const keyName = credProvider === "vercel" ? "VERCEL_TOKEN" : "RENDER_API_KEY";
+    try {
+      await apiFetch(`/api/v1/providers/${credProvider}/credentials`, {
+        method: "PUT",
+        body: JSON.stringify({ secrets: { [keyName]: credSecret.trim() } }),
+      });
+      setCredSecret("");
+      await refreshAll();
+      setStatusBanner({ kind: "ok", text: `Saved encrypted ${keyName} for ${credProvider}.` });
+    } catch (err) {
+      setStatusBanner({ kind: "err", text: err instanceof Error ? err.message : "Failed to save credentials" });
     }
   }
 
@@ -781,6 +819,9 @@ export default function ProjectDockDashboard() {
                             <ActionBtn label="Launch Local" icon={<Play size={12} />} onClick={() => void launchProjectLocally(p.id)} />
                           )
                         )}
+                        {p.repo_url && (
+                          <ActionBtn label="Deploy Cloud" icon={<Rocket size={12} />} onClick={() => void deployProjectCloud(p.id)} />
+                        )}
                         <ActionBtn label="Manifest" onClick={() => void inspectManifest(p)} />
                         <ActionBtn label="Plan Deploy" onClick={() => void planDeployment(p.id)} />
                         <ActionBtn label="AI Diagnose" onClick={() => void runAiDiagnosis(p.id)} />
@@ -1043,6 +1084,33 @@ export default function ProjectDockDashboard() {
                     Copy now (shown once): {createdToken}
                   </div>
                 )}
+              </div>
+
+              <div style={{ background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "var(--radius)", padding: 16, display: "grid", gap: 12 }}>
+                <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Cloud Provider Credentials (Encrypted Vault)</h2>
+                <p style={{ margin: 0, fontSize: 12, color: "var(--muted)" }}>
+                  Save your Render or Vercel API token once to enable 1-click cloud deployments from Projects.
+                </p>
+                <form onSubmit={saveProviderCredentials} style={{ display: "flex", gap: 8 }}>
+                  <select
+                    value={credProvider}
+                    onChange={(e) => setCredProvider(e.target.value)}
+                    style={{ padding: "8px 10px", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: "var(--radius)", fontSize: 13 }}
+                  >
+                    <option value="render">Render (RENDER_API_KEY)</option>
+                    <option value="vercel">Vercel (VERCEL_TOKEN)</option>
+                  </select>
+                  <input
+                    type="password"
+                    value={credSecret}
+                    onChange={(e) => setCredSecret(e.target.value)}
+                    placeholder="Paste provider API token..."
+                    style={{ flex: 1, padding: "8px 10px", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: "var(--radius)", fontSize: 13 }}
+                  />
+                  <button type="submit" style={{ padding: "8px 14px", background: "var(--accent)", color: "#fff", border: 0, borderRadius: "var(--radius)", fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+                    Save Encrypted
+                  </button>
+                </form>
               </div>
             </>
           )}

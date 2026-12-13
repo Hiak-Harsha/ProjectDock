@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
+import os
+
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
-from sqlalchemy import select
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from projectdock.ai.agent import diagnose_project_failure
 from projectdock.api.deps import get_current_user, require_roles
-from projectdock.db.models import Deployment, Project, User
+from projectdock.core.security import decrypt_secrets, encrypt_secrets
+from projectdock.db.models import Deployment, HealthCheck, Project, ProjectManifestRecord, ProviderCredential, User
 from projectdock.db.session import get_db
-from projectdock.deployment.providers import list_providers, verify_endpoint_url
+from projectdock.deployment.cloud_deployers import deploy_to_render, deploy_to_vercel, select_best_cloud_provider
+from projectdock.deployment.providers import PROVIDER_CATALOG, list_providers, verify_endpoint_url
+from projectdock.schemas.api import DeploymentResponse
+from projectdock.schemas.manifest import ProjectManifest
 from projectdock.services.audit import record_audit_event
 
 router = APIRouter(prefix="/api/v1", tags=["operations"])
@@ -21,10 +29,172 @@ class DiagnoseRequest(BaseModel):
     use_ollama: bool = True
 
 
+class ProviderCredentialsUpsert(BaseModel):
+    secrets: dict[str, str] = Field(default_factory=dict)
+
+
+class CloudDeployRequest(BaseModel):
+    provider: str | None = None
+    environment_name: str = "production"
+
+
+def _load_provider_secrets(db: Session, provider_id: str) -> dict[str, str]:
+    rec = db.scalar(select(ProviderCredential).where(ProviderCredential.provider_id == provider_id))
+    stored = decrypt_secrets(rec.encrypted_secrets) if rec and rec.encrypted_secrets else {}
+    cap = PROVIDER_CATALOG.get(provider_id)
+    if cap:
+        for env_var in cap.required_env_vars:
+            if env_var not in stored and os.environ.get(env_var):
+                stored[env_var] = os.environ[env_var]
+    return stored
+
+
 @router.get("/providers")
-def get_providers(_: User = Depends(get_current_user)) -> list[dict]:
+def get_providers(_: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[dict]:
     """List supported cloud & local execution providers with limits and credential status."""
-    return list_providers()
+    items = list_providers()
+    for item in items:
+        pid = item["id"]
+        cap = PROVIDER_CATALOG.get(pid)
+        if cap and cap.required_env_vars:
+            secrets = _load_provider_secrets(db, pid)
+            item["credentials_configured"] = all(bool(secrets.get(k)) for k in cap.required_env_vars)
+    return items
+
+
+@router.put("/providers/{provider_id}/credentials")
+def upsert_provider_credentials(
+    provider_id: str,
+    payload: ProviderCredentialsUpsert,
+    current_user: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> dict:
+    if provider_id not in PROVIDER_CATALOG:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Unknown provider: {provider_id}")
+    rec = db.scalar(select(ProviderCredential).where(ProviderCredential.provider_id == provider_id))
+    encrypted = encrypt_secrets(payload.secrets) if payload.secrets else ""
+    if rec is None:
+        rec = ProviderCredential(provider_id=provider_id, encrypted_secrets=encrypted)
+        db.add(rec)
+    else:
+        rec.encrypted_secrets = encrypted
+    db.commit()
+    record_audit_event(
+        db,
+        actor_type="user",
+        actor_id=current_user.id,
+        action="provider.credentials_upsert",
+        resource_type="provider_credential",
+        resource_id=provider_id,
+        detail={"keys": sorted(payload.secrets.keys())},
+    )
+    return {"provider_id": provider_id, "credentials_configured": bool(payload.secrets)}
+
+
+@router.post("/projects/{project_id}/deploy-cloud", response_model=DeploymentResponse)
+def one_click_cloud_deploy(
+    project_id: str,
+    payload: CloudDeployRequest | None = None,
+    current_user: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> Deployment:
+    """1-click cloud deployment matched to project architecture using encrypted provider credentials."""
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    if not project.repo_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project needs a GitHub repo_url to deploy to cloud providers",
+        )
+
+    rec = db.scalar(
+        select(ProjectManifestRecord)
+        .where(ProjectManifestRecord.project_id == project.id)
+        .order_by(ProjectManifestRecord.version.desc())
+    )
+    manifest = ProjectManifest.model_validate_json(rec.manifest_json) if rec else None
+    provider = (payload.provider if payload and payload.provider else None) or select_best_cloud_provider(
+        project.architecture_kind
+    )
+    env_name = payload.environment_name if payload else "production"
+    secrets = _load_provider_secrets(db, provider)
+
+    if provider == "render":
+        api_key = secrets.get("RENDER_API_KEY", "")
+        if not api_key:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Missing RENDER_API_KEY. Add it in Settings -> Cloud Provider Credentials.",
+            )
+        result = deploy_to_render(
+            api_key=api_key,
+            repo_url=project.repo_url,
+            branch=project.default_branch,
+            service_name=project.slug,
+            languages=manifest.languages if manifest else ["Python"],
+            build_cmd=manifest.build_commands[0] if manifest and manifest.build_commands else "",
+            start_cmd=manifest.start_commands[0] if manifest and manifest.start_commands else "",
+        )
+    elif provider == "vercel":
+        token = secrets.get("VERCEL_TOKEN", "")
+        if not token:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Missing VERCEL_TOKEN. Add it in Settings -> Cloud Provider Credentials.",
+            )
+        result = deploy_to_vercel(
+            token=token,
+            repo_url=project.repo_url,
+            branch=project.default_branch,
+            project_name=project.slug,
+        )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Direct 1-click cloud API adapter not yet enabled for '{provider}' (use 'render' or 'vercel').",
+        )
+
+    count = db.scalar(select(func.count()).select_from(Deployment).where(Deployment.project_id == project.id)) or 0
+    now = datetime.now(timezone.utc)
+    dep = Deployment(
+        project_id=project.id,
+        environment_name=env_name,
+        provider=provider,
+        status="healthy" if result.ok else "failed",
+        branch=project.default_branch,
+        release_tag=f"v{count + 1}",
+        endpoint_url=result.endpoint_url,
+        plan_json=json.dumps({"strategy": f"cloud-{provider}", "external_id": result.external_id}),
+        build_logs=result.logs,
+        failure_reason=result.error,
+        triggered_by=f"cloud_deploy:{current_user.username}",
+        started_at=now,
+        finished_at=now,
+    )
+    db.add(dep)
+    db.commit()
+    db.refresh(dep)
+
+    if result.ok and result.endpoint_url:
+        existing_hc = db.scalar(
+            select(HealthCheck).where(HealthCheck.project_id == project.id, HealthCheck.target_url == result.endpoint_url)
+        )
+        if existing_hc is None:
+            db.add(HealthCheck(project_id=project.id, environment_name=env_name, target_url=result.endpoint_url))
+            db.commit()
+
+    record_audit_event(
+        db,
+        actor_type="user",
+        actor_id=current_user.id,
+        action="deployment.cloud_deploy",
+        resource_type="deployment",
+        resource_id=dep.id,
+        status="success" if result.ok else "failed",
+        detail={"provider": provider, "endpoint_url": result.endpoint_url},
+    )
+    return dep
 
 
 @router.post("/deployments/{deployment_id}/verify-url")
