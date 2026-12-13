@@ -9,6 +9,7 @@ from typing import Optional
 import typer
 import uvicorn
 
+from projectdock.agent.runner import run_agent_loop, run_agent_tick
 from projectdock.core.config import get_settings
 from projectdock.deployment.planner import build_deployment_plan
 from projectdock.discovery.scanner import discover_local_project
@@ -57,6 +58,22 @@ def serve(
         port=port or settings.port,
         reload=reload,
     )
+
+
+@app.command("agent-tick")
+def agent_tick(name: str = typer.Option("windows-local-primary", help="Agent name")) -> None:
+    """Run a single local agent heartbeat + process supervision cycle."""
+    result = run_agent_tick(agent_name=name, boot_start=False)
+    typer.echo(json.dumps(result, indent=2))
+
+
+@app.command("agent-run")
+def agent_run(
+    name: str = typer.Option("windows-local-primary", help="Agent name"),
+    interval: int = typer.Option(15, help="Supervision interval in seconds"),
+) -> None:
+    """Run the continuous Windows Local Execution Agent daemon."""
+    run_agent_loop(agent_name=name, interval_seconds=interval)
 
 
 if __name__ == "__main__":

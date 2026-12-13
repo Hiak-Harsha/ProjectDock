@@ -188,3 +188,83 @@ class GitHubEvent(Base):
     action_taken: Mapped[str] = mapped_column(String(128), default="recorded", nullable=False)
     payload_summary_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class LocalAgent(Base):
+    __tablename__ = "local_agents"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    hostname: Mapped[str] = mapped_column(String(128), nullable=False)
+    os_name: Mapped[str] = mapped_column(String(64), default="Windows", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="online", nullable=False)
+    cpu_percent: Mapped[float] = mapped_column(default=0.0, nullable=False)
+    memory_percent: Mapped[float] = mapped_column(default=0.0, nullable=False)
+    disk_percent: Mapped[float] = mapped_column(default=0.0, nullable=False)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class ManagedProcess(Base):
+    __tablename__ = "managed_processes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    agent_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("local_agents.id", ondelete="SET NULL"), nullable=True)
+    command: Mapped[str] = mapped_column(String(512), nullable=False)
+    working_dir: Mapped[str] = mapped_column(String(512), nullable=False)
+    port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pid: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="stopped", nullable=False)
+    restart_policy: Mapped[str] = mapped_column(String(32), default="on-failure", nullable=False)
+    max_restarts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    restart_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    auto_start_on_boot: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    log_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class HealthCheck(Base):
+    __tablename__ = "health_checks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    environment_name: Mapped[str] = mapped_column(String(32), default="local", nullable=False)
+    target_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    interval_seconds: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    failure_threshold: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_status: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
+    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_latency_ms: Mapped[float | None] = mapped_column(nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class Incident(Base):
+    __tablename__ = "incidents"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    source: Mapped[str] = mapped_column(String(32), default="health_check", nullable=False)
+    severity: Mapped[str] = mapped_column(String(32), default="critical", nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    detail: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="open", nullable=False)
+    dedup_key: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class NotificationChannel(Base):
+    __tablename__ = "notification_channels"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    channel_type: Mapped[str] = mapped_column(String(32), nullable=False)  # log | webhook | telegram | desktop
+    encrypted_config: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)

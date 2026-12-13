@@ -29,3 +29,8 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Frontend / Desktop build artifacts
+node_modules/
+dashboard/.next/
+desktop/src-tauri/target/

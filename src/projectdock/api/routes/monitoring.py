@@ -1,0 +1,253 @@
+"""Local agent, process supervision, health monitoring, incidents, and notifications routes."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from projectdock.agent.supervisor import (
+    check_and_recover_process,
+    read_process_logs,
+    start_managed_process,
+    stop_managed_process,
+)
+from projectdock.api.deps import get_current_user, require_roles
+from projectdock.core.security import encrypt_secrets
+from projectdock.db.models import (
+    HealthCheck,
+    Incident,
+    LocalAgent,
+    ManagedProcess,
+    NotificationChannel,
+    Project,
+    User,
+)
+from projectdock.db.session import get_db
+from projectdock.monitoring.health import run_health_check
+from projectdock.schemas.api import (
+    AgentHeartbeatRequest,
+    AgentResponse,
+    HealthCheckCreate,
+    HealthCheckResponse,
+    IncidentResponse,
+    ManagedProcessCreate,
+    ManagedProcessResponse,
+    NotificationChannelCreate,
+    NotificationChannelResponse,
+)
+from projectdock.services.audit import record_audit_event
+
+router = APIRouter(prefix="/api/v1", tags=["monitoring"])
+
+
+@router.post("/agents/heartbeat", response_model=AgentResponse)
+def agent_heartbeat(
+    payload: AgentHeartbeatRequest,
+    _: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> LocalAgent:
+    agent = db.scalar(select(LocalAgent).where(LocalAgent.name == payload.name))
+    now = datetime.now(timezone.utc)
+    if agent is None:
+        agent = LocalAgent(
+            name=payload.name,
+            hostname=payload.hostname,
+            os_name=payload.os_name,
+            status="online",
+            cpu_percent=payload.cpu_percent,
+            memory_percent=payload.memory_percent,
+            disk_percent=payload.disk_percent,
+            last_heartbeat_at=now,
+        )
+        db.add(agent)
+    else:
+        agent.hostname = payload.hostname
+        agent.os_name = payload.os_name
+        agent.status = "online"
+        agent.cpu_percent = payload.cpu_percent
+        agent.memory_percent = payload.memory_percent
+        agent.disk_percent = payload.disk_percent
+        agent.last_heartbeat_at = now
+    db.commit()
+    db.refresh(agent)
+    return agent
+
+
+@router.get("/agents", response_model=list[AgentResponse])
+def list_agents(_: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[LocalAgent]:
+    return list(db.scalars(select(LocalAgent).order_by(LocalAgent.created_at.desc())).all())
+
+
+@router.post("/processes", response_model=ManagedProcessResponse, status_code=status.HTTP_201_CREATED)
+def register_process(
+    payload: ManagedProcessCreate,
+    current_user: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> ManagedProcess:
+    if not db.get(Project, payload.project_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    proc = ManagedProcess(
+        project_id=payload.project_id,
+        command=payload.command,
+        working_dir=payload.working_dir,
+        port=payload.port,
+        restart_policy=payload.restart_policy,
+        max_restarts=payload.max_restarts,
+        auto_start_on_boot=payload.auto_start_on_boot,
+    )
+    db.add(proc)
+    db.commit()
+    db.refresh(proc)
+    record_audit_event(
+        db,
+        actor_type="user",
+        actor_id=current_user.id,
+        action="process.register",
+        resource_type="managed_process",
+        resource_id=proc.id,
+    )
+    return proc
+
+
+@router.get("/processes", response_model=list[ManagedProcessResponse])
+def list_processes(_: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[ManagedProcess]:
+    return list(db.scalars(select(ManagedProcess).order_by(ManagedProcess.created_at.desc())).all())
+
+
+@router.post("/processes/{process_id}/start", response_model=ManagedProcessResponse)
+def start_process_route(
+    process_id: str,
+    current_user: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> ManagedProcess:
+    proc = db.get(ManagedProcess, process_id)
+    if not proc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Process not found")
+    ok, msg = start_managed_process(proc)
+    db.commit()
+    db.refresh(proc)
+    record_audit_event(
+        db,
+        actor_type="user",
+        actor_id=current_user.id,
+        action="process.start",
+        resource_type="managed_process",
+        resource_id=proc.id,
+        status="success" if ok else "failed",
+        detail={"message": msg},
+    )
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=msg)
+    return proc
+
+
+@router.post("/processes/{process_id}/stop", response_model=ManagedProcessResponse)
+def stop_process_route(
+    process_id: str,
+    current_user: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> ManagedProcess:
+    proc = db.get(ManagedProcess, process_id)
+    if not proc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Process not found")
+    ok, msg = stop_managed_process(proc)
+    db.commit()
+    db.refresh(proc)
+    record_audit_event(
+        db,
+        actor_type="user",
+        actor_id=current_user.id,
+        action="process.stop",
+        resource_type="managed_process",
+        resource_id=proc.id,
+        status="success" if ok else "failed",
+        detail={"message": msg},
+    )
+    return proc
+
+
+@router.post("/processes/{process_id}/supervise", response_model=ManagedProcessResponse)
+def supervise_process_route(
+    process_id: str,
+    _: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> ManagedProcess:
+    proc = db.get(ManagedProcess, process_id)
+    if not proc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Process not found")
+    check_and_recover_process(proc)
+    db.commit()
+    db.refresh(proc)
+    return proc
+
+
+@router.get("/processes/{process_id}/logs")
+def get_process_logs_route(
+    process_id: str,
+    tail: int = 100,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    proc = db.get(ManagedProcess, process_id)
+    if not proc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Process not found")
+    return {"process_id": proc.id, "logs": read_process_logs(proc, tail_lines=tail)}
+
+
+@router.post("/health-checks", response_model=HealthCheckResponse, status_code=status.HTTP_201_CREATED)
+def create_health_check_route(
+    payload: HealthCheckCreate,
+    _: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> HealthCheck:
+    if not db.get(Project, payload.project_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    hc = HealthCheck(
+        project_id=payload.project_id,
+        environment_name=payload.environment_name,
+        target_url=payload.target_url,
+        interval_seconds=payload.interval_seconds,
+        failure_threshold=payload.failure_threshold,
+    )
+    db.add(hc)
+    db.commit()
+    db.refresh(hc)
+    return hc
+
+
+@router.post("/health-checks/{check_id}/run", response_model=HealthCheckResponse)
+def run_health_check_route(
+    check_id: str,
+    _: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> HealthCheck:
+    hc = db.get(HealthCheck, check_id)
+    if not hc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Health check not found")
+    return run_health_check(db, hc)
+
+
+@router.get("/incidents", response_model=list[IncidentResponse])
+def list_incidents_route(_: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[Incident]:
+    return list(db.scalars(select(Incident).order_by(Incident.created_at.desc())).all())
+
+
+@router.post("/notifications/channels", response_model=NotificationChannelResponse, status_code=status.HTTP_201_CREATED)
+def create_notification_channel(
+    payload: NotificationChannelCreate,
+    _: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> NotificationChannel:
+    ch = NotificationChannel(
+        name=payload.name,
+        channel_type=payload.channel_type,
+        encrypted_config=encrypt_secrets(payload.config) if payload.config else "",
+        is_enabled=payload.is_enabled,
+    )
+    db.add(ch)
+    db.commit()
+    db.refresh(ch)
+    return ch

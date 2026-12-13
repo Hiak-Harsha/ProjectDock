@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ProjectDock Companion</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0b0f14; color: #e6edf5; padding: 16px; }
+    h1 { font-size: 16px; margin: 0 0 12px; }
+    .card { background: #111821; border: 1px solid #233042; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+    button { background: #38bdf8; color: #061018; border: 0; border-radius: 6px; padding: 6px 10px; font-weight: 600; cursor: pointer; }
+    input { width: 100%; box-sizing: border-box; padding: 8px; margin-bottom: 8px; background: #111821; color: #e6edf5; border: 1px solid #233042; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h1>ProjectDock Companion</h1>
+  <div class="card">
+    <input id="apiToken" type="password" placeholder="Paste ProjectDock API Token (pd_...)" />
+    <button id="connectBtn">Connect</button>
+    <button id="openDashBtn">Open Dashboard</button>
+  </div>
+  <div id="agentStatus" class="card">Agent: Not connected</div>
+  <div id="processes"></div>
+  <script>
+    const API = "http://127.0.0.1:8742";
+    const tokenInput = document.getElementById("apiToken");
+    tokenInput.value = localStorage.getItem("pd_api_token") || "";
+
+    async function refresh() {
+      const tok = localStorage.getItem("pd_api_token");
+      if (!tok) return;
+      const headers = { "X-API-Token": tok };
+      const [agents, procs] = await Promise.all([
+        fetch(`${API}/api/v1/agents`, { headers }).then(r => r.json()),
+        fetch(`${API}/api/v1/processes`, { headers }).then(r => r.json()),
+      ]);
+      document.getElementById("agentStatus").textContent = agents.length
+        ? `Agent ${agents[0].name}: ${agents[0].status} (CPU ${agents[0].cpu_percent}%)`
+        : "Agent: No heartbeat yet";
+      const container = document.getElementById("processes");
+      container.innerHTML = "";
+      for (const p of procs) {
+        const div = document.createElement("div");
+        div.className = "card";
+        div.innerHTML = `<div><strong>${p.command}</strong> [${p.status}]</div>`;
+        const btn = document.createElement("button");
+        btn.textContent = p.status === "running" ? "Stop" : "Start";
+        btn.onclick = async () => {
+          const action = p.status === "running" ? "stop" : "start";
+          await fetch(`${API}/api/v1/processes/${p.id}/${action}`, { method: "POST", headers });
+          refresh();
+        };
+        div.appendChild(btn);
+        container.appendChild(div);
+      }
+    }
+
+    document.getElementById("connectBtn").onclick = () => {
+      localStorage.setItem("pd_api_token", tokenInput.value.trim());
+      refresh();
+    };
+    document.getElementById("openDashBtn").onclick = () => {
+      window.open("http://127.0.0.1:3000", "_blank");
+    };
+    refresh();
+  </script>
+</body>
+</html>

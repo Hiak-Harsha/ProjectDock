@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from projectdock import __version__
 from projectdock.api.deps import rate_limit_guard
-from projectdock.api.routes import auth, deployments, github, projects
+from projectdock.api.routes import auth, deployments, github, monitoring, operations, projects
 from projectdock.core.config import get_settings
 
 
@@ -36,6 +36,8 @@ def create_app() -> FastAPI:
     app.include_router(projects.router)
     app.include_router(deployments.router)
     app.include_router(github.router)
+    app.include_router(monitoring.router)
+    app.include_router(operations.router)
     return app
 
 
