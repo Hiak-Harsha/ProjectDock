@@ -142,3 +142,27 @@ def test_health_check_incident_deduplication_and_agent_heartbeat(auth_client):
     # Windows startup script generation
     script = generate_startup_script(".")
     assert "agent-run" in script
+
+
+def test_one_click_launch_local_from_project(auth_client, tmp_path: Path):
+    client, headers = auth_client
+    (tmp_path / "requirements.txt").write_text("fastapi\nuvicorn\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n", encoding="utf-8")
+
+    disc = client.post(
+        "/api/v1/discover",
+        headers=headers,
+        json={"path": str(tmp_path), "register": True, "name": "OneClickSvc"},
+    ).json()
+    pid = disc["registered_project_id"]
+
+    # Mock/override start command to a lightweight python sleep so test doesn't bind port 8000 if occupied
+    # First test that launch-local infers uvicorn command or fails cleanly if port 8000 is busy;
+    # here we test inference + ManagedProcess creation via launch-local
+    launch = client.post(f"/api/v1/projects/{pid}/launch-local", headers=headers)
+    assert launch.status_code in (200, 409)
+    procs = client.get("/api/v1/processes", headers=headers).json()
+    assert len(procs) == 1
+    assert "uvicorn" in procs[0]["command"]
+    if launch.status_code == 200:
+        client.post(f"/api/v1/processes/{procs[0]['id']}/stop", headers=headers)

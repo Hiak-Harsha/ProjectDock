@@ -352,6 +352,19 @@ export default function ProjectDockDashboard() {
     }
   }
 
+  async function launchProjectLocally(projectId: string) {
+    try {
+      const proc = await apiFetch<ManagedProcess>(`/api/v1/projects/${projectId}/launch-local`, { method: "POST" });
+      await refreshAll();
+      setStatusBanner({
+        kind: "ok",
+        text: `Launched PID ${proc.pid ?? "running"}${proc.port ? ` on http://127.0.0.1:${proc.port}` : ""}.`,
+      });
+    } catch (err) {
+      setStatusBanner({ kind: "err", text: err instanceof Error ? err.message : "Local launch failed" });
+    }
+  }
+
   async function controlProcess(procId: string, action: "start" | "stop" | "supervise") {
     try {
       await apiFetch(`/api/v1/processes/${procId}/${action}`, { method: "POST" });
@@ -724,7 +737,10 @@ export default function ProjectDockDashboard() {
                     <EmptyState text="No matching projects found." />
                   </div>
                 ) : (
-                  filteredProjects.map((p, idx) => (
+                  filteredProjects.map((p, idx) => {
+                    const proc = processes.find((pr) => pr.project_id === p.id);
+                    const isRunning = proc?.status === "running";
+                    return (
                     <div
                       key={p.id}
                       style={{
@@ -740,6 +756,7 @@ export default function ProjectDockDashboard() {
                         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                           <span style={{ fontWeight: 600, fontSize: 14 }}>{p.name}</span>
                           <Badge text={p.execution_target} tone={p.execution_target === "cloud" ? "accent" : "neutral"} />
+                          {isRunning && <Badge text={`running${proc?.port ? ` :${proc.port}` : ""}`} tone="ok" />}
                           <span className="font-mono" style={{ fontSize: 11, color: "var(--muted)" }}>{p.architecture_kind}</span>
                         </div>
                         <div className="font-mono" style={{ fontSize: 11, color: "var(--muted)", marginTop: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -747,12 +764,30 @@ export default function ProjectDockDashboard() {
                         </div>
                       </div>
                       <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                        {isRunning && proc?.port && (
+                          <a
+                            href={`http://127.0.0.1:${proc.port}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 10px", background: "var(--ok-soft)", color: "var(--ok)", border: "1px solid #bbf7d0", borderRadius: "var(--radius)", fontSize: 12, textDecoration: "none", fontWeight: 600 }}
+                          >
+                            Open :{proc.port}
+                          </a>
+                        )}
+                        {p.local_path && (
+                          isRunning && proc ? (
+                            <ActionBtn label="Stop" icon={<Square size={12} />} onClick={() => void controlProcess(proc.id, "stop")} />
+                          ) : (
+                            <ActionBtn label="Launch Local" icon={<Play size={12} />} onClick={() => void launchProjectLocally(p.id)} />
+                          )
+                        )}
                         <ActionBtn label="Manifest" onClick={() => void inspectManifest(p)} />
                         <ActionBtn label="Plan Deploy" onClick={() => void planDeployment(p.id)} />
                         <ActionBtn label="AI Diagnose" onClick={() => void runAiDiagnosis(p.id)} />
                       </div>
                     </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </>

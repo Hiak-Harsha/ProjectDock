@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
@@ -23,6 +24,7 @@ from projectdock.db.models import (
     ManagedProcess,
     NotificationChannel,
     Project,
+    ProjectManifestRecord,
     User,
 )
 from projectdock.db.session import get_db
@@ -38,6 +40,7 @@ from projectdock.schemas.api import (
     NotificationChannelCreate,
     NotificationChannelResponse,
 )
+from projectdock.schemas.manifest import ProjectManifest
 from projectdock.services.audit import record_audit_event
 
 router = APIRouter(prefix="/api/v1", tags=["monitoring"])
@@ -251,3 +254,107 @@ def create_notification_channel(
     db.commit()
     db.refresh(ch)
     return ch
+
+
+def _infer_local_launch(project: Project, db: Session) -> tuple[str, str, int | None]:
+    """Infer (command, working_dir, port) from a project's manifest and local directory."""
+    if not project.local_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Project has no local_path; cannot launch locally",
+        )
+    root = Path(project.local_path)
+    if not root.is_dir():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Local directory not found: {root}")
+
+    rec = db.scalar(
+        select(ProjectManifestRecord)
+        .where(ProjectManifestRecord.project_id == project.id)
+        .order_by(ProjectManifestRecord.version.desc())
+    )
+    manifest = ProjectManifest.model_validate_json(rec.manifest_json) if rec else None
+
+    # Prefer backend component if fullstack, else first component with a start command
+    working_dir = root
+    command = ""
+    port: int | None = None
+
+    if manifest:
+        backend_comp = next((c for c in manifest.components if c.role == "backend" and c.start_commands), None)
+        comp = backend_comp or next((c for c in manifest.components if c.start_commands), None)
+        if comp:
+            working_dir = (root / comp.path).resolve() if comp.path != "." else root
+            command = comp.start_commands[0]
+            port = comp.ports[0] if comp.ports else (manifest.ports[0] if manifest.ports else None)
+        elif manifest.start_commands:
+            command = manifest.start_commands[0]
+            port = manifest.ports[0] if manifest.ports else None
+
+    if not command:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No start command detected in manifest; register a ManagedProcess manually with your custom command",
+        )
+
+    # Use project's own .venv python for uvicorn/python commands if present
+    for venv_py in (working_dir / ".venv" / "Scripts" / "python.exe", root / ".venv" / "Scripts" / "python.exe"):
+        if venv_py.is_file() and command.startswith("uvicorn "):
+            command = f'"{venv_py}" -m {command}'
+            break
+
+    return command, str(working_dir), port
+
+
+@router.post("/projects/{project_id}/launch-local", response_model=ManagedProcessResponse)
+def launch_project_locally(
+    project_id: str,
+    current_user: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> ManagedProcess:
+    """Zero-touch 1-click local launch: infer command, register ManagedProcess, start detached, and add HealthCheck."""
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    proc = db.scalar(select(ManagedProcess).where(ManagedProcess.project_id == project.id))
+    if proc is None:
+        command, working_dir, port = _infer_local_launch(project, db)
+        proc = ManagedProcess(
+            project_id=project.id,
+            command=command,
+            working_dir=working_dir,
+            port=port,
+            restart_policy="on-failure",
+            max_restarts=3,
+            auto_start_on_boot=True,
+        )
+        db.add(proc)
+        db.commit()
+        db.refresh(proc)
+
+    ok, msg = start_managed_process(proc)
+    db.commit()
+    db.refresh(proc)
+
+    if ok and proc.port:
+        target_url = f"http://127.0.0.1:{proc.port}"
+        existing_hc = db.scalar(
+            select(HealthCheck).where(HealthCheck.project_id == project.id, HealthCheck.target_url == target_url)
+        )
+        if existing_hc is None:
+            db.add(HealthCheck(project_id=project.id, environment_name="local", target_url=target_url))
+            db.commit()
+
+    record_audit_event(
+        db,
+        actor_type="user",
+        actor_id=current_user.id,
+        action="project.launch_local",
+        resource_type="managed_process",
+        resource_id=proc.id,
+        status="success" if ok else "failed",
+        detail={"project_id": project.id, "message": msg},
+    )
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=msg)
+    return proc
