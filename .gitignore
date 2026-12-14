@@ -34,3 +34,6 @@ Thumbs.db
 node_modules/
 dashboard/.next/
 desktop/src-tauri/target/
+
+# Machine-specific generated startup script
+scripts/start_agent_hidden.ps1
