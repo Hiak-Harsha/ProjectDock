@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Bot,
@@ -130,6 +130,39 @@ interface AiDiagnosis {
   }[];
 }
 
+interface HealthCheck {
+  id: string;
+  project_id: string;
+  environment_name: string;
+  target_url: string;
+  interval_seconds: number;
+  failure_threshold: number;
+  last_status: string;
+  last_http_status?: number | null;
+  last_latency_ms?: number | null;
+  consecutive_failures: number;
+  last_checked_at?: string | null;
+}
+
+interface SchedulerStatus {
+  enabled: boolean;
+  running: boolean;
+  poll_seconds: number;
+  total_runs: number;
+  last_run_at?: string | null;
+  last_checks_evaluated?: number;
+  last_error?: string | null;
+}
+
+interface AiExecuteResult {
+  ok: boolean;
+  action_type: string;
+  tier: string;
+  approved: boolean;
+  message: string;
+  detail: Record<string, unknown>;
+}
+
 const API_BASE = process.env.NEXT_PUBLIC_PROJECTDOCK_API_URL || "http://127.0.0.1:8742";
 
 export default function ProjectDockDashboard() {
@@ -150,6 +183,12 @@ export default function ProjectDockDashboard() {
   const [planEnv, setPlanEnv] = useState<string>("local");
   const [deployments, setDeployments] = useState<Deployment[]>([]);
   const [aiReport, setAiReport] = useState<AiDiagnosis | null>(null);
+  const [aiActionResult, setAiActionResult] = useState<AiExecuteResult | null>(null);
+  const [aiExecuting, setAiExecuting] = useState<string | null>(null);
+  const [healthChecks, setHealthChecks] = useState<HealthCheck[]>([]);
+  const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(null);
+  const [streamLogsModal, setStreamLogsModal] = useState<{ procId: string; title: string; lines: string[]; streaming: boolean } | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
 
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [targetFilter, setTargetFilter] = useState<string>("all");
@@ -188,6 +227,7 @@ export default function ProjectDockDashboard() {
         setDiscoverModalOpen(false);
         setLogsModal(null);
         setManifestModal(null);
+        stopLogStream();
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -217,13 +257,15 @@ export default function ProjectDockDashboard() {
     if (!token) return;
     setBusy(true);
     try {
-      const [p, prov, proc, inc, ag, aud] = await Promise.all([
+      const [p, prov, proc, inc, ag, aud, hcs, sched] = await Promise.all([
         apiFetch<Project[]>("/api/v1/projects"),
         apiFetch<Provider[]>("/api/v1/providers"),
         apiFetch<ManagedProcess[]>("/api/v1/processes"),
         apiFetch<Incident[]>("/api/v1/incidents"),
         apiFetch<Agent[]>("/api/v1/agents"),
         apiFetch<AuditEvent[]>("/api/v1/audit?limit=20"),
+        apiFetch<HealthCheck[]>("/api/v1/health-checks"),
+        apiFetch<SchedulerStatus>("/api/v1/monitoring/scheduler/status"),
       ]);
       setProjects(p);
       setProviders(prov);
@@ -231,6 +273,8 @@ export default function ProjectDockDashboard() {
       setIncidents(inc);
       setAgents(ag);
       setAudits(aud);
+      setHealthChecks(hcs);
+      setSchedulerStatus(sched);
       if (!selectedProjectId && p.length > 0) {
         setSelectedProjectId(p[0].id);
       }
@@ -422,8 +466,73 @@ export default function ProjectDockDashboard() {
     }
   }
 
+  function stopLogStream() {
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+      streamAbortRef.current = null;
+    }
+    setStreamLogsModal(null);
+  }
+
+  async function streamProcessLogs(procId: string) {
+    stopLogStream();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    setStreamLogsModal({
+      procId,
+      title: `Live Stream: Process ${procId.slice(0, 8)}`,
+      lines: [],
+      streaming: true,
+    });
+
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/processes/${procId}/logs/stream?tail=50`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`Stream failed (${res.status})`);
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split("\n\n");
+        buffer = events.pop() || "";
+        const newLines: string[] = [];
+        for (const evt of events) {
+          for (const raw of evt.split("\n")) {
+            if (raw.startsWith("data:")) {
+              try {
+                const parsed = JSON.parse(raw.slice(5).trim()) as { line?: string };
+                if (parsed.line) newLines.push(parsed.line);
+              } catch {
+                // ignore keepalive/non-json lines
+              }
+            }
+          }
+        }
+        if (newLines.length > 0) {
+          setStreamLogsModal((prev) =>
+            prev ? { ...prev, lines: [...prev.lines, ...newLines].slice(-300) } : prev
+          );
+        }
+      }
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") {
+        setStatusBanner({ kind: "err", text: err instanceof Error ? err.message : "Live stream ended" });
+      }
+    } finally {
+      setStreamLogsModal((prev) => (prev ? { ...prev, streaming: false } : prev));
+    }
+  }
+
   async function runAiDiagnosis(projectId: string) {
     try {
+      setAiActionResult(null);
       const report = await apiFetch<AiDiagnosis>(`/api/v1/ai/diagnose/${projectId}`, {
         method: "POST",
         body: JSON.stringify({ use_ollama: true }),
@@ -432,6 +541,45 @@ export default function ProjectDockDashboard() {
       setSection("ai");
     } catch (err) {
       setStatusBanner({ kind: "err", text: err instanceof Error ? err.message : "AI diagnosis failed" });
+    }
+  }
+
+  async function executeAiAction(
+    projectId: string,
+    act: AiDiagnosis["proposed_actions"][number]
+  ) {
+    if (act.requires_approval) {
+      const confirmed = window.confirm(`Approve and execute destructive remediation: "${act.title}"?`);
+      if (!confirmed) return;
+    }
+    setAiExecuting(act.action_type);
+    try {
+      const res = await apiFetch<AiExecuteResult>(`/api/v1/ai/execute/${projectId}`, {
+        method: "POST",
+        body: JSON.stringify({
+          action_type: act.action_type,
+          tier: act.tier,
+          title: act.title,
+          approved: act.requires_approval,
+        }),
+      });
+      setAiActionResult(res);
+      await refreshAll();
+      setStatusBanner({ kind: "ok", text: res.message });
+    } catch (err) {
+      setStatusBanner({ kind: "err", text: err instanceof Error ? err.message : "AI remediation failed" });
+    } finally {
+      setAiExecuting(null);
+    }
+  }
+
+  async function runDueHealthChecks() {
+    try {
+      const evaluated = await apiFetch<HealthCheck[]>("/api/v1/monitoring/health-checks/run-due", { method: "POST" });
+      await refreshAll();
+      setStatusBanner({ kind: "ok", text: `Evaluated ${evaluated.length} due health check(s).` });
+    } catch (err) {
+      setStatusBanner({ kind: "err", text: err instanceof Error ? err.message : "Failed to run due checks" });
     }
   }
 
@@ -934,6 +1082,7 @@ export default function ProjectDockDashboard() {
                             <ActionBtn label="Stop" icon={<Square size={12} />} onClick={() => void controlProcess(proc.id, "stop")} />
                           )}
                           <ActionBtn label="Logs" onClick={() => void viewProcessLogs(proc.id)} />
+                          <ActionBtn label="Live Stream" icon={<Activity size={12} />} onClick={() => void streamProcessLogs(proc.id)} />
                         </div>
                       </div>
                     ))}
@@ -961,7 +1110,27 @@ export default function ProjectDockDashboard() {
 
           {section === "monitoring" && (
             <>
-              <h1 className="font-display" style={{ margin: 0, fontSize: 30, fontWeight: 400 }}>Monitoring & Incidents</h1>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                <h1 className="font-display" style={{ margin: 0, fontSize: 30, fontWeight: 400 }}>Monitoring & Incidents</h1>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  {schedulerStatus && (
+                    <Badge
+                      text={
+                        schedulerStatus.running
+                          ? `Scheduler: active (${schedulerStatus.poll_seconds}s · ${schedulerStatus.total_runs} runs)`
+                          : "Scheduler: idle"
+                      }
+                      tone={schedulerStatus.running ? "ok" : "neutral"}
+                    />
+                  )}
+                  <button
+                    onClick={() => void runDueHealthChecks()}
+                    style={{ padding: "8px 12px", background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "var(--radius)", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
+                  >
+                    Run Due Checks
+                  </button>
+                </div>
+              </div>
 
               <form onSubmit={createAndRunHealthCheck} style={{ display: "flex", gap: 8, background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "var(--radius)", padding: 12 }}>
                 <select
@@ -983,6 +1152,25 @@ export default function ProjectDockDashboard() {
                   Run HTTP Check
                 </button>
               </form>
+
+              {healthChecks.length > 0 && (
+                <div style={{ background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "var(--radius)" }}>
+                  <div style={{ padding: "10px 16px", borderBottom: "1px solid var(--border)", fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>
+                    Registered Health Checks ({healthChecks.length})
+                  </div>
+                  {healthChecks.map((hc, idx) => (
+                    <div key={hc.id} style={{ padding: "10px 16px", borderTop: idx === 0 ? 0 : "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <div>
+                        <div className="font-mono" style={{ fontSize: 12 }}>{hc.target_url}</div>
+                        <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
+                          every {hc.interval_seconds}s · latency {hc.last_latency_ms ?? "—"} ms · failures {hc.consecutive_failures}/{hc.failure_threshold}
+                        </div>
+                      </div>
+                      <Badge text={hc.last_status} tone={hc.last_status === "healthy" ? "ok" : hc.last_status === "unhealthy" ? "err" : "neutral"} />
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div style={{ background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "var(--radius)" }}>
                 {incidents.length === 0 ? (
@@ -1048,16 +1236,49 @@ export default function ProjectDockDashboard() {
                     <h3 style={{ margin: "0 0 10px", fontSize: 14 }}>Tiered Action Proposals</h3>
                     <div style={{ display: "grid", gap: 8 }}>
                       {aiReport.proposed_actions.map((act, i) => (
-                        <div key={i} style={{ padding: "10px 12px", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: "var(--radius)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <div key={i} style={{ padding: "10px 12px", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: "var(--radius)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
                           <div>
                             <div style={{ fontWeight: 600, fontSize: 13 }}>{act.title}</div>
                             <div style={{ fontSize: 12, color: "var(--muted)" }}>{act.rationale}</div>
                           </div>
-                          <Badge text={act.tier} tone={act.requires_approval ? "warn" : "ok"} />
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                            <Badge text={act.tier} tone={act.requires_approval ? "warn" : "ok"} />
+                            <button
+                              disabled={!selectedProjectId || aiExecuting === act.action_type}
+                              onClick={() => selectedProjectId && void executeAiAction(selectedProjectId, act)}
+                              style={{
+                                padding: "6px 10px",
+                                background: act.requires_approval ? "var(--accent)" : "var(--ink)",
+                                color: "#fff",
+                                border: 0,
+                                borderRadius: "var(--radius)",
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: "pointer",
+                              }}
+                            >
+                              {aiExecuting === act.action_type
+                                ? "Running..."
+                                : act.requires_approval
+                                  ? "Approve & Execute"
+                                  : "Execute"}
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
                   </div>
+
+                  {aiActionResult && (
+                    <div style={{ background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "var(--radius)", padding: 14 }}>
+                      <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
+                        Remediation Result: {aiActionResult.message}
+                      </div>
+                      <pre className="font-mono" style={{ margin: 0, fontSize: 11, color: "var(--muted)", whiteSpace: "pre-wrap" }}>
+                        {JSON.stringify(aiActionResult.detail, null, 2)}
+                      </pre>
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -1163,6 +1384,23 @@ export default function ProjectDockDashboard() {
         <Modal title={logsModal.title} onClose={() => setLogsModal(null)} wide>
           <pre className="font-mono" style={{ margin: 0, maxHeight: "60vh", overflow: "auto", padding: 12, background: "var(--bg)", border: "1px solid var(--border)", borderRadius: "var(--radius)", fontSize: 12 }}>
             {logsModal.content}
+          </pre>
+        </Modal>
+      )}
+
+      {streamLogsModal && (
+        <Modal title={streamLogsModal.title} onClose={stopLogStream} wide>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+            <Badge text={streamLogsModal.streaming ? "SSE Streaming Live" : "Stream Ended"} tone={streamLogsModal.streaming ? "ok" : "neutral"} />
+            <button
+              onClick={stopLogStream}
+              style={{ padding: "4px 10px", background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "var(--radius)", fontSize: 11, cursor: "pointer" }}
+            >
+              Close Stream
+            </button>
+          </div>
+          <pre className="font-mono" style={{ margin: 0, maxHeight: "60vh", overflow: "auto", padding: 12, background: "var(--bg)", border: "1px solid var(--border)", borderRadius: "var(--radius)", fontSize: 12 }}>
+            {streamLogsModal.lines.length > 0 ? streamLogsModal.lines.join("\n") : "(waiting for log output...)"}
           </pre>
         </Modal>
       )}

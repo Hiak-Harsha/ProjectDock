@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -29,6 +32,7 @@ from projectdock.db.models import (
 )
 from projectdock.db.session import get_db
 from projectdock.monitoring.health import run_health_check
+from projectdock.monitoring.scheduler import run_due_health_checks
 from projectdock.schemas.api import (
     AgentHeartbeatRequest,
     AgentResponse,
@@ -198,6 +202,93 @@ def get_process_logs_route(
     if not proc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Process not found")
     return {"process_id": proc.id, "logs": read_process_logs(proc, tail_lines=tail)}
+
+
+@router.get("/processes/{process_id}/logs/stream")
+async def stream_process_logs_route(
+    process_id: str,
+    request: Request,
+    tail: int = 50,
+    once: bool = False,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """Stream managed process logs in real time over Server-Sent Events (SSE)."""
+    proc = db.get(ManagedProcess, process_id)
+    if not proc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Process not found")
+
+    log_path = Path(proc.log_path) if proc.log_path else None
+    initial_text = read_process_logs(proc, tail_lines=tail)
+
+    async def event_generator():
+        offset = log_path.stat().st_size if log_path and log_path.exists() else 0
+        if initial_text:
+            for line in initial_text.splitlines():
+                yield f"data: {json.dumps({'line': line})}\n\n"
+        else:
+            yield f"data: {json.dumps({'status': proc.status, 'line': ''})}\n\n"
+
+        if once:
+            yield "event: end\ndata: {}\n\n"
+            return
+
+        idle_ticks = 0
+        while True:
+            if await request.is_disconnected():
+                break
+            if log_path and log_path.exists():
+                size = log_path.stat().st_size
+                if size < offset:
+                    offset = 0
+                if size > offset:
+                    with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                        fh.seek(offset)
+                        chunk = fh.read()
+                        offset = fh.tell()
+                    for line in chunk.splitlines():
+                        yield f"data: {json.dumps({'line': line})}\n\n"
+                    idle_ticks = 0
+                    continue
+            idle_ticks += 1
+            if idle_ticks >= 10:
+                yield ": keepalive\n\n"
+                idle_ticks = 0
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/health-checks", response_model=list[HealthCheckResponse])
+def list_health_checks_route(
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[HealthCheck]:
+    return list(db.scalars(select(HealthCheck).order_by(HealthCheck.created_at.desc())).all())
+
+
+@router.get("/monitoring/scheduler/status")
+def get_scheduler_status(
+    request: Request,
+    _: User = Depends(get_current_user),
+) -> dict:
+    scheduler = getattr(request.app.state, "health_scheduler", None)
+    if scheduler is None:
+        return {"enabled": False, "running": False, "poll_seconds": 0, "total_runs": 0}
+    return scheduler.status()
+
+
+@router.post("/monitoring/health-checks/run-due", response_model=list[HealthCheckResponse])
+def run_due_health_checks_route(
+    _: User = Depends(require_roles("admin", "operator")),
+    db: Session = Depends(get_db),
+) -> list[HealthCheck]:
+    """Immediately evaluate all health checks whose interval has elapsed."""
+    return run_due_health_checks(db)
 
 
 @router.post("/health-checks", response_model=HealthCheckResponse, status_code=status.HTTP_201_CREATED)

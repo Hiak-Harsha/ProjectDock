@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     github_token: str = ""
     github_webhook_secret: str = ""
 
+    # Autonomous health-check scheduler
+    health_scheduler_enabled: bool = True
+    health_scheduler_poll_seconds: int = 15
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
