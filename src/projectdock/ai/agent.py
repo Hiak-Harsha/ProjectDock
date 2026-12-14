@@ -173,7 +173,7 @@ def diagnose_project_failure(
         f"Reason: {safe_reason}\nLogs:\n{safe_logs}\n</untrusted_data>"
     )
     try:
-        with httpx.Client(timeout=8.0) as client:
+        with httpx.Client(timeout=30.0) as client:
             resp = client.post(
                 f"{ollama_url}/api/generate",
                 json={"model": ollama_model, "prompt": prompt, "stream": False, "format": "json"},

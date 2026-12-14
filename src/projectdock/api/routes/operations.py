@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from projectdock.ai.agent import diagnose_project_failure
 from projectdock.api.deps import get_current_user, require_roles
 from projectdock.core.security import decrypt_secrets, encrypt_secrets
-from projectdock.db.models import Deployment, HealthCheck, Project, ProjectManifestRecord, ProviderCredential, User
+from projectdock.db.models import Deployment, HealthCheck, Incident, Project, ProjectManifestRecord, ProviderCredential, User
 from projectdock.db.session import get_db
 from projectdock.deployment.cloud_deployers import deploy_to_render, deploy_to_vercel, select_best_cloud_provider
 from projectdock.deployment.providers import PROVIDER_CATALOG, list_providers, verify_endpoint_url
@@ -237,12 +237,31 @@ def ai_diagnose_project(
     latest_dep = db.scalar(
         select(Deployment).where(Deployment.project_id == project_id).order_by(Deployment.created_at.desc())
     )
+    if not latest_dep or not latest_dep.failure_reason:
+        failed_dep = db.scalar(
+            select(Deployment)
+            .where(Deployment.project_id == project_id, Deployment.status == "failed")
+            .order_by(Deployment.created_at.desc())
+        )
+        if failed_dep:
+            latest_dep = failed_dep
+
+    open_incident = db.scalar(
+        select(Incident)
+        .where(Incident.project_id == project_id, Incident.status == "open")
+        .order_by(Incident.created_at.desc())
+    )
+    logs = latest_dep.build_logs if latest_dep else ""
+    failure_reason = (latest_dep.failure_reason if latest_dep else None) or (
+        f"{open_incident.title}: {open_incident.detail}" if open_incident else None
+    )
+
     report = diagnose_project_failure(
         project_name=project.name,
         architecture_kind=project.architecture_kind,
         execution_target=project.execution_target,
-        logs=latest_dep.build_logs if latest_dep else "",
-        failure_reason=latest_dep.failure_reason if latest_dep else None,
+        logs=logs,
+        failure_reason=failure_reason,
         use_ollama=payload.use_ollama if payload else True,
     )
     record_audit_event(
